@@ -1,5 +1,9 @@
+#ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -29,11 +33,51 @@ struct ScanDeadline {
     }
 };
 uint32_t rol(uint32_t x, unsigned n) { n &= 31; return (x << n) | (x >> ((32-n)&31)); }
-std::string utf8(const std::wstring& s) {
-    if(s.empty()) return {};
-    int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0,nullptr,nullptr);
-    if(!n) throw Invalid("Invalid UTF-16 resource name");
-    std::string r(n,'\0'); WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),int(s.size()),r.data(),n,nullptr,nullptr); return r;
+
+std::string utf8(const std::u16string& s) {
+    std::string r;
+    for(size_t i = 0; i < s.size(); i++) {
+        uint32_t c=s[i];
+
+        if(c >= 0xD800 && c < 0xDC00) {
+            if(i + 1 >= s.size() || s[i+1] < 0xDC00 || s[i+1] > 0xDFFF) throw Invalid("Invalid UTF-16 resource name");
+            c = 0x10000 +((c - 0xD800) << 10) + (uint32_t(s[++i]) - 0xDC00);
+        } else if (c >= 0xDC00 && c <= 0xDFFF) throw Invalid("Invalid UTF-16 resource name");
+
+        if(c < 0x80) r += char(c);
+
+        else if (c < 0x800) {
+          r += char(0xC0 | (c >> 6));
+          r += char(0x80 | (c & 63));
+        }
+
+        else if (c < 0x10000) {
+          r += char(0xE0 | (c >> 12));
+          r += char(0x80 |((c >> 6) & 63));
+          r += char(0x80 | (c & 63));
+        }
+        else {
+          r += char(0xF0 | (c >> 18));
+          r += char(0x80 | ((c >> 12) & 63));
+          r += char(0x80 | ((c >> 6) & 63));
+          r += char(0x80 | (c & 63));
+        }
+    }
+
+    return r;
+}
+
+std::string pathUtf8(const fs::path& p) {
+  auto u=p.u8string();
+  return std::string(u.begin(),u.end());
+}
+
+unsigned long processId() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
 }
 std::string hex(uint64_t n) { std::ostringstream s; s<<"0x"<<std::hex<<n; return s.str(); }
 std::string quote(const std::string& s) {
@@ -89,14 +133,14 @@ class Parser {
     }
     ID id(uint32_t v) const {
         if(!(v&0x80000000)) { if(v>65535) throw Invalid("Resource ID out of range"); return {false,v,{}}; }
-        uint64_t off=v&0x7fffffff; std::wstring s;
+        uint64_t off=v&0x7fffffff; std::u16string s;
         for(unsigned j=0;j<4096;j++) {
             if(deadline) deadline->check();
             uint64_t rva=uint64_t(result.rva)+off+j*2;
             if(rva>=tableEnd||2>tableEnd-rva) throw Invalid("Name outside table section");
             uint16_t c=pe.u16(pe.map(rva,2))^uint16_t(rol(result.key,j)+j);
             if(!c) { if(s.empty()) throw Invalid("Empty resource name"); return {true,0,utf8(s)}; }
-            s.push_back(wchar_t(c));
+            s.push_back(char16_t(c));
         }
         throw Invalid("Resource name exceeds 4095 UTF-16 units");
     }
@@ -179,11 +223,11 @@ void writeFile(const fs::path& path,const char* bytes,size_t n) {
 void extract(const PE& pe,const Table& t,const fs::path& input,const fs::path& output) {
     if(fs::exists(output)) throw Invalid("Output directory already exists; choose a new --output directory");
     if(!fs::is_directory(output.parent_path())) throw Invalid("Output parent directory does not exist");
-    fs::path staging=output; staging+=L".partial-"+std::to_wstring(GetCurrentProcessId());
+    fs::path staging=output; staging+=".partial-"+std::to_string(processId());
     if(!fs::create_directory(staging)) throw Invalid("Temporary output directory already exists");
     try {
         std::ostringstream manifest;
-        manifest<<"{\n  \"format\": \"vmprotect-resource-extractor-1\",\n  \"input\": "<<quote(utf8(input.filename().wstring()))
+        manifest<<"{\n  \"format\": \"vmprotect-resource-extractor-1\",\n  \"input\": "<<quote(pathUtf8(input.filename()))
           <<",\n  \"architecture\": "<<quote(pe.x64?"x64":"x32")<<",\n  \"table_rva\": "<<quote(hex(t.rva))<<",\n  \"key\": "<<quote(hex(t.key))
           <<",\n  \"validation\": \"structural; plaintext is not authenticated\",\n  \"resources\": [\n";
         for(size_t index=0;index<t.resources.size();index++) {
@@ -193,18 +237,18 @@ void extract(const PE& pe,const Table& t,const fs::path& input,const fs::path& o
             writeFile(staging/filename,reinterpret_cast<const char*>(plain.data()),plain.size());
             manifest<<"    {\"type\": "<<r.ids[0].json()<<", \"name\": "<<r.ids[1].json()<<", \"language\": "<<r.ids[2].json()<<", \"codepage\": "<<r.codepage<<", \"data_rva\": "<<quote(hex(r.rva))<<", \"size\": "<<r.size<<", \"file\": "<<quote(filename)<<"}"<<(index+1<t.resources.size()?",":"")<<"\n";
         }
-        manifest<<"  ]\n}\n"; auto m=manifest.str(); writeFile(staging/L"manifest.json",m.data(),m.size());
+        manifest<<"  ]\n}\n"; auto m=manifest.str(); writeFile(staging/"manifest.json",m.data(),m.size());
         fs::rename(staging,output);
     } catch(...) { std::error_code ec; fs::remove_all(staging,ec); throw; }
 }
-uint32_t number(const std::wstring& s) {
-    size_t end=0; if(s.empty()||s[0]==L'-') throw Invalid("Invalid numeric argument");
+uint32_t number(const std::string& s) {
+    size_t end=0; if(s.empty()||s[0]=='-') throw Invalid("Invalid numeric argument");
     auto n=std::stoull(s,&end,0); if(end!=s.size()||n>0xffffffffull) throw Invalid("Numeric argument outside DWORD range"); return uint32_t(n);
 }
 void help() {
     std::cout<<"VMProtect Resource Extractor - standalone\n\n"
-      "Usage: vmp-resource-extractor.exe input.exe [--output directory] [--list]\n"
-      "       vmp-resource-extractor.exe input.dll --table-rva 0x... --key 0x...\n\n"
+      "Usage: vmp-resource-extractor input.exe [--output directory] [--list]\n"
+      "       vmp-resource-extractor input.dll --table-rva 0x... --key 0x...\n\n"
       "Reads the PE file without executing it. Extracts the private resource tree\n"
       "to numbered binary files plus manifest.json (type, name, language, codepage).\n"
       "The original file is never patched. An existing output folder is not replaced.\n"
@@ -213,20 +257,20 @@ void help() {
       "Use 0x prefixes for hexadecimal arguments.\n";
 }
 #ifndef RESOURCE_SCANNER_LIBRARY
-int wmain(int argc,wchar_t** argv) {
+template<class Char> int run(int argc,Char** argv) {
     try {
         if(argc<2) { help(); return 0; }
         fs::path input,output; bool list=false,hasRva=false,hasKey=false; uint32_t rva=0,key=0;
         for(int i=1;i<argc;i++) {
-            std::wstring a=argv[i];
-            auto next=[&](){ if(i+1>=argc) throw Invalid("Missing option value"); return std::wstring(argv[++i]); };
-            if(a==L"--help"||a==L"-h") {help();return 0;}
-            else if(a==L"--output"||a==L"-o") output=next();
-            else if(a==L"--list") list=true;
-            else if(a==L"--table-rva") {rva=number(next());hasRva=true;}
-            else if(a==L"--key") {key=number(next());hasKey=true;}
-            else if(!a.empty()&&a[0]==L'-') throw Invalid("Unknown option");
-            else if(input.empty()) input=a; else throw Invalid("Specify one input file");
+            fs::path ap(argv[i]); std::string a=pathUtf8(ap);
+            auto next=[&](){ if(i+1>=argc) throw Invalid("Missing option value"); return fs::path(argv[++i]); };
+            if(a=="--help"||a=="-h") {help();return 0;}
+            else if(a=="--output"||a=="-o") output=next();
+            else if(a=="--list") list=true;
+            else if(a=="--table-rva") {rva=number(pathUtf8(next()));hasRva=true;}
+            else if(a=="--key") {key=number(pathUtf8(next()));hasKey=true;}
+            else if(!a.empty()&&a[0]=='-') throw Invalid("Unknown option");
+            else if(input.empty()) input=ap; else throw Invalid("Specify one input file");
         }
         if(input.empty()||hasRva!=hasKey) throw Invalid("Specify an input and supply both --table-rva and --key, or neither");
         input=fs::absolute(input); PE pe(input);
@@ -236,10 +280,15 @@ int wmain(int argc,wchar_t** argv) {
         for(const auto& t:tables) std::cout<<"table="<<hex(t.rva)<<" key="<<hex(t.key)<<" resources="<<t.resources.size()<<" bytes="<<t.total<<"\n";
         if(list) return 0;
         if(tables.size()!=1) throw Invalid("Multiple valid tables found; select one using --table-rva and --key");
-        if(output.empty()) { output=input; output+=L".resources"; } else output=fs::absolute(output);
+        if(output.empty()) { output=input; output+=".resources"; } else output=fs::absolute(output);
         extract(pe,tables[0],input,output);
-        std::cout<<"Extracted "<<tables[0].resources.size()<<" resources.\nOutput: "<<utf8(output.wstring())<<"\n";
+        std::cout<<"Extracted "<<tables[0].resources.size()<<" resources.\nOutput: "<<pathUtf8(output)<<"\n";
         return 0;
     } catch(const std::exception& e) {std::cerr<<"error: "<<e.what()<<"\n";return 1;}
 }
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv) { return run(argc,argv); }
+#else
+int main(int argc,char** argv) { return run(argc,argv); }
+#endif
 #endif
